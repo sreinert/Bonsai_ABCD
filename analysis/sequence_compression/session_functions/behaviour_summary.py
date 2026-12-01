@@ -328,13 +328,16 @@ def get_p_lick_per_stim(Performances, condition='abbb', remove_disengagement=Fal
             all_lm_lick_counts, all_distance_bin_counts, all_avail_distance_bin_counts, 
             None, None, None, None, None)
 
-def get_lick_counts_sessions(sessions, data, settings, misses=False, omissions=False, condition='abbb', subcondition=None, require_other_a_reward=False, calculate_distances=None, exclude_b_after_invalid_a=None, excluded_b_as_zero=False, *, mouse_id=None, save_root=None, parse_functions=None, save_plot=True):
+def get_lick_counts_sessions(sessions, data, settings, misses=False, omissions=False, condition='abbb', subcondition=None, require_other_a_reward=False, calculate_distances=None, exclude_b_after_invalid_a=None, excluded_b_as_zero=False, *, mouse_id=None, save_root=None, parse_functions=None, save_plot=True, maximum_lick_count=None):
     '''Calculate and plot lick counts for AAB and periodic conditions (e.g. ABAB and ABB).
 
     Distance-from-rewarded-A plots are optional and disabled by default for
     omission trials, where a rewarded reference A may be absent.
     Returns a raw table with one row per included landmark and a summary
     table with the count, mean, and sample SD for each landmark type.
+
+    When ``maximum_lick_count`` is set, larger finite counts are treated as
+    outliers and excluded from the returned tables, statistics, and plots.
     '''
 
     _require_output_context(mouse_id, save_root)
@@ -353,6 +356,7 @@ def get_lick_counts_sessions(sessions, data, settings, misses=False, omissions=F
     # Collect data
     all_data = defaultdict(lambda: {"dist": [], "lick": [], "counts": []})
     count_rows = []
+    excluded_high_lick_counts = 0
 
     for s, sess in enumerate(sessions):
         session_id = utils.extract_session_id(sess)  
@@ -371,6 +375,12 @@ def get_lick_counts_sessions(sessions, data, settings, misses=False, omissions=F
                 # zero rather than being excluded. Keep this opt-in because it
                 # reproduces old figures but is not the preferred analysis.
                 counts = np.nan_to_num(counts, nan=0.0)
+            if maximum_lick_count is not None:
+                high_count_mask = (
+                    np.isfinite(counts) & (counts > maximum_lick_count)
+                )
+                excluded_high_lick_counts += int(np.sum(high_count_mask))
+                counts = counts[~high_count_mask]
             all_data[landmark_type]["counts"].append(counts)
             for lick_count in counts[np.isfinite(counts)]:
                 count_rows.append({
@@ -394,6 +404,18 @@ def get_lick_counts_sessions(sessions, data, settings, misses=False, omissions=F
                 key = f"B{i+1}" if len(A_B_diff) > 1 else "B"
                 all_data[key]["dist"].append(A_B_diff[i])
                 all_data[key]["lick"].append(licked_Bs[i])
+
+    if maximum_lick_count is not None:
+        if excluded_high_lick_counts:
+            print(
+                f'[LICK OUTLIER FILTER] Ignored {excluded_high_lick_counts} '
+                f'landmark lick count(s) > {maximum_lick_count}.'
+            )
+        else:
+            print(
+                f'[LICK OUTLIER FILTER] No landmark lick counts '
+                f'> {maximum_lick_count} found.'
+            )
 
     # Concatenate across sessions
     for k in all_data:

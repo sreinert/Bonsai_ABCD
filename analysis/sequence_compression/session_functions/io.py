@@ -300,8 +300,17 @@ def load_data(base_path):
     treadmill_reader = Csv("treadmill-speed/treadmill-speed_*", ["Seconds", "Value"])
     treadmill_data = aeon.load(behav_path, treadmill_reader)
 
-    buffer_reader = Csv("analog-data/analog-data_*", ["Seconds", "Value"])
-    buffer_data = aeon.load(behav_path, buffer_reader)
+    analog_csv = sorted((behav_path / "analog-data").glob("analog-data_*.csv"))
+    if analog_csv:
+        buffer_reader = Csv("analog-data/analog-data_*", ["Seconds", "Value"])
+        buffer_data = aeon.load(behav_path, buffer_reader)
+    else:
+        # Frozen-clock recovery cannot reconstruct the NIDAQ stream. Keep an
+        # empty Buffer column so recovered behavioural CSVs remain loadable.
+        buffer_data = pd.DataFrame(
+            {"Value": pd.Series(dtype=float)},
+            index=events_data.index[:0],
+        )
 
     # Fix buffer resets
     buffer_vals = buffer_data['Value'].values.copy()
@@ -377,8 +386,17 @@ def load_data(base_path):
     with pd.option_context("future.no_silent_downcasting", True):
         sess_dataframe['Licks'] = sess_dataframe['Licks'].fillna(False).astype(bool) 
 
-    #crop sess_dataframe to when Buffer starts being non-zero
-    sess_dataframe = sess_dataframe[sess_dataframe['Buffer'] >= 0]
+    # Sequence-compression analyses historically use Buffer as the dataframe
+    # row index for landmark- and reward-centred windows. Frozen-clock
+    # recovery cannot restore analog samples, so provide the equivalent row
+    # index for that purpose only. This does not represent recovered analog
+    # measurements; the source analog-data directory remains absent.
+    if sess_dataframe['Buffer'].isna().all():
+        sess_dataframe['Buffer'] = np.arange(len(sess_dataframe), dtype=float)
+        sess_dataframe.attrs['synthetic_buffer_index'] = True
+    else:
+        sess_dataframe.attrs['synthetic_buffer_index'] = False
+        sess_dataframe = sess_dataframe[sess_dataframe['Buffer'] >= 0]
 
     return sess_dataframe
 
