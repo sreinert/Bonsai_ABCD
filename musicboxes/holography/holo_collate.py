@@ -236,10 +236,11 @@ def collated_dir(project_root=hio.PROJECT_ROOT):
 
 # ---------------------------------------------------------------- discovery and status
 
-def discover_sessions(project_root=hio.PROJECT_ROOT, exclude=()):
+def discover_sessions(project_root=hio.PROJECT_ROOT, exclude=(), holo_suffix='SR'):
     """One row per holo session folder BehaviourAligned_robust/sub-*/ses-holo-*: session_id
     ('<mouse>_<holo tag>'), mouse, holo_tag, source_tag (from roi_match_<source_tag>.csv; None before
-    match_rois ran), date, out_dir, raw_funcimg, project_root. exclude: session_ids to leave out."""
+    match_rois ran), date, out_dir, raw_funcimg, project_root, holo_suffix (preprocessed folder suffix,
+    used only for the FOV images). exclude: session_ids to leave out."""
     root = Path(ceph_path(project_root))
     rows = []
     for out in sorted((root / 'BehaviourAligned_robust').glob('sub-*/ses-holo-*')):
@@ -258,8 +259,9 @@ def discover_sessions(project_root=hio.PROJECT_ROOT, exclude=()):
                      'source_tag': matches[-1].stem[len('roi_match_'):] if matches else None,
                      'date': date.group(1) if date else '', 'out_dir': out,
                      'raw_funcimg': root / 'rawdata' / out.parent.name / out.name / 'funcimg',
-                     'project_root': root})
-    cols = ['session_id', 'mouse', 'holo_tag', 'source_tag', 'date', 'out_dir', 'raw_funcimg', 'project_root']
+                     'project_root': root, 'holo_suffix': holo_suffix})
+    cols = ['session_id', 'mouse', 'holo_tag', 'source_tag', 'date', 'out_dir', 'raw_funcimg', 'project_root',
+            'holo_suffix']
     return pd.DataFrame(rows, columns=cols).sort_values(['mouse', 'date', 'holo_tag']).reset_index(drop=True)
 
 
@@ -425,10 +427,37 @@ def _extract_trialamp(rec, um):
     return {'trialamp.npz': {'A': d['A'], 'trial': d['trial']}, 'trialamp_trials.csv': t, 'trialamp_units.csv': units}
 
 
+def _fov_paths(rec):
+    """(plane dir, stim_cells.csv, stat_projected.npy) of a session; plane None if not found."""
+    out = Path(rec['out_dir'])
+    try:
+        plane = hio.session_paths(rec['mouse'], rec['holo_tag'], rec['project_root'], rec.get('holo_suffix', 'SR'))['plane']
+    except FileNotFoundError:
+        plane = None
+    return plane, out / 'stim_cells.csv', out / 'stat_projected.npy'
+
+
+def _extract_fov(rec, um):
+    """Mean image of the holo session and a label image of the targets' masks (source_roi + 1; 0 = none):
+    the holo ROI for matched targets, the projected source mask otherwise (as response_factors.cell_mask)."""
+    plane, sc_path, proj_path = _fov_paths(rec)
+    mean_img = hio.load_mean_images(plane)[0].astype(np.float32)
+    stat = hio.load_rois(plane)['stat']
+    proj = {int(q['source_roi']): q for q in np.load(proj_path, allow_pickle=True)} if proj_path.exists() else {}
+    sc = pd.read_csv(sc_path)
+    labels = np.zeros(mean_img.shape, np.int32)
+    for c in sc[sc.condition != 'blank'].itertuples():
+        m = stat[int(c.holo_roi)] if c.status == 'matched' else proj.get(int(c.source_roi))
+        if m is not None:
+            labels[m['ypix'], m['xpix']] = int(c.source_roi) + 1
+    return {'fov.npz': {'mean_img': mean_img, 'labels': labels}}
+
+
 def _group_inputs(rec):
     """group -> (required inputs, optional inputs), each a list of paths."""
     out = Path(rec['out_dir'])
     gp = _gp_path(rec)
+    plane, sc, proj = _fov_paths(rec)
     glm_files = [out / f'glm_coupling{_sfx(c)}.npz' for c in CONDITIONS] + \
                 [out / f'glm_units{_sfx(c)}.csv' for c in CONDITIONS]
     return {
@@ -439,12 +468,15 @@ def _group_inputs(rec):
         'trialamp': ([out / 'trial_amplitudes.npz', out / 'trial_amplitudes_trials.csv', out / 'follower_units.csv'],
                      [gp, out / 'stim_cells.csv']),
         'glm': ([out / 'glm_rsa_conditions.csv', out / 'glm_rsa_condition_diffs.csv'], glm_files),
+        'fov': ([sc, plane / 'stat.npy' if plane else Path('/nonexistent'), plane / 'ops.npy' if plane else Path('/nonexistent')],
+                [proj]),
     }
 
 
-EXTRACT = {'targets': _extract_targets, 'pairs': _extract_pairs, 'glm': _extract_glm, 'trialamp': _extract_trialamp}
+EXTRACT = {'targets': _extract_targets, 'pairs': _extract_pairs, 'glm': _extract_glm, 'trialamp': _extract_trialamp,
+           'fov': _extract_fov}
 GROUP_FILES = {'targets': ['targets.csv', 'trials.csv'], 'pairs': ['pairs.csv.gz'],
-               'trialamp': ['trialamp.npz', 'trialamp_trials.csv', 'trialamp_units.csv'],
+               'trialamp': ['trialamp.npz', 'trialamp_trials.csv', 'trialamp_units.csv'], 'fov': ['fov.npz'],
                'glm': ['glm_rsa.csv', 'glm_diffs.csv', 'glm_pairs.csv.gz']}
 
 
@@ -539,6 +571,12 @@ def load_all(sessions, cache_root):
             data['trialamp'][r.session_id] = {'A': np.load(cdir / 'trialamp.npz')['A'], 'mouse': r.mouse,
                                               'trials': pd.read_csv(cdir / 'trialamp_trials.csv'), 'units': u,
                                               'um_per_px': float(u.um_per_px.iloc[0])}
+    data['fov'] = {}
+    for r in sessions.itertuples():
+        f = Path(cache_root) / r.session_id / 'fov.npz'
+        if f.exists():
+            d = np.load(f)
+            data['fov'][r.session_id] = {'mean_img': d['mean_img'], 'labels': d['labels']}
     return data
 
 
@@ -859,6 +897,117 @@ def repeated_targets(targets, min_success=4):
             r = stats.spearmanr(both[tags[0]], both[tags[1]])
             summ.attrs['spearman'] = (tags[0], tags[1], r.statistic, r.pvalue, len(both))
     return wide, summ
+
+
+def fit_hotspots(targets, col='amp_mean'):
+    """Per session the response hotspot of response_factors.fit_power_centre (isotropic 2D Gaussian of the
+    target's mean response against target position; in-sample, so for locating, not testing). Adds the
+    hotspot's distance from the FOV centre (px and um) and, per target, the distance to its session's
+    hotspot. Returns (hotspots table, targets with dist_hotspot_um)."""
+    from musicboxes.holography.response_factors import fit_power_centre
+    t = _ok_targets(targets)
+    rows = []
+    for sid, g in t.groupby('session_id', sort=False):
+        try:
+            f = fit_power_centre(g, col)
+        except RuntimeError:
+            f = dict(x0=np.nan, y0=np.nan, sigma=np.nan, A=np.nan, c=np.nan)
+        um = g.um_per_px.iloc[0]
+        rows.append({'session_id': sid, 'mouse': g.mouse.iloc[0], 'x0': f['x0'], 'y0': f['y0'],
+                     'sigma_um': abs(f['sigma']) * um, 'A': f['A'], 'c': f['c'],
+                     'offset_x_um': (f['x0'] - hio.FOV_CENTRE) * um, 'offset_y_um': (f['y0'] - hio.FOV_CENTRE) * um,
+                     'dist_centre_um': np.hypot(f['x0'] - hio.FOV_CENTRE, f['y0'] - hio.FOV_CENTRE) * um, 'n_targets': len(g)})
+    hs = pd.DataFrame(rows)
+    h = hs.set_index('session_id')
+    t['dist_hotspot_um'] = np.hypot(t.x_target - t.session_id.map(h.x0), t.y_target - t.session_id.map(h.y0)) * t.um_per_px
+    for sid, g in t.groupby('session_id', sort=False):
+        for d, k in (('target_dist_centre_um', 'rho_centre'), ('dist_hotspot_um', 'rho_hotspot')):
+            hs.loc[hs.session_id == sid, k] = stats.spearmanr(g[d], g.n_success, nan_policy='omit').statistic
+    return hs, t
+
+
+def _fov_fill(labels, roi_values, cmap, norm):
+    """RGBA image: every target mask (labels = source_roi + 1) filled with cmap(norm(value))."""
+    lut = np.zeros((labels.max() + 1, 4))
+    for roi, v in roi_values.items():
+        if np.isfinite(v) and roi + 1 < len(lut):
+            lut[int(roi) + 1] = cmap(norm(v), alpha=0.85)
+    return lut[labels]
+
+
+def plot_fov_sessions(fov, targets, hotspots, save_path=None):
+    """One row per session: mean image with every target's mask filled by its number of successful trials,
+    the FOV centre (x) and the session's response hotspot (* and dashed circle = sigma); the same map
+    filled by the eye flash; success against distance from the FOV centre and from the hotspot."""
+    from matplotlib.colors import Normalize
+    t = targets
+    sids = [s for s in dict.fromkeys(t.session_id) if s in fov]
+    cmap = holo.colormap()
+    fig, axes = plt.subplots(len(sids), 3, figsize=(19, 6 * len(sids)), squeeze=False,
+                             gridspec_kw={'width_ratios': [1.15, 1.15, 1]})
+    h = hotspots.set_index('session_id')
+    for i, sid in enumerate(sids):
+        g = t[t.session_id == sid]
+        img, lab = fov[sid]['mean_img'], fov[sid]['labels']
+        hx, hy, sig = h.loc[sid, 'x0'], h.loc[sid, 'y0'], h.loc[sid, 'sigma_um'] / g.um_per_px.iloc[0]
+        lo, hi = np.nanpercentile(g.eye_flash, [2, 98]) if g.eye_flash.notna().any() else (0, 1)
+        for ax, col, norm, clab in ((axes[i, 0], 'n_success', Normalize(0, int(g.n_trials.max())), 'successful trials'),
+                                    (axes[i, 1], 'eye_flash', Normalize(lo, hi), 'eye flash (light delivered)')):
+            ax.imshow(img, cmap='gray', clim=holo.display_range(img))
+            ax.imshow(_fov_fill(lab, dict(zip(g.source_roi, g[col])), cmap, norm))
+            ax.plot(img.shape[1] / 2, img.shape[0] / 2, 'x', color='w', ms=10, mew=2)
+            if np.isfinite(hx):
+                ax.plot(hx, hy, '*', color='w', ms=16, mec='k')
+                ax.add_patch(plt.Circle((hx, hy), sig, fill=False, color='w', ls='--', lw=1.2))
+            ax.set_xlim(0, img.shape[1])
+            ax.set_ylim(img.shape[0], 0)
+            ax.set_axis_off()
+            fig.colorbar(plt.cm.ScalarMappable(norm, cmap), ax=ax, fraction=0.04, label=clab)
+        r = h.loc[sid]
+        axes[i, 0].set_title(f"{sid}: targets by successful trials\nhotspot {r.dist_centre_um:.0f} um from centre "
+                             f"(dx {r.offset_x_um:+.0f}, dy {r.offset_y_um:+.0f} um), sigma {r.sigma_um:.0f} um", fontsize=10)
+        axes[i, 1].set_title(f'{sid}: targets by eye flash (no neural data)', fontsize=10)
+        ax = axes[i, 2]
+        for d, c, k in (('target_dist_centre_um', ACCENT, 'rho_centre'), ('dist_hotspot_um', SUCC_COL, 'rho_hotspot')):
+            lab_ = 'FOV centre' if d.startswith('target') else 'hotspot (in-sample)'
+            ax.scatter(g[d], g.frac_success, s=14, color=c, alpha=0.7, lw=0, label=f'{lab_}: rho = {r[k]:.2f}')
+            cc, m, s = _binned(g[d], g.frac_success, np.arange(0, 340, 40))
+            ax.plot(cc, m, '-', color=c, lw=2)
+        ax.set_xlabel('target distance (um)')
+        ax.set_ylabel('fraction of successful trials')
+        ax.legend(frameon=False, fontsize=8)
+        _despine(ax)
+    fig.suptitle('Where in the FOV does stimulation work? (x = FOV centre; * and dashed circle = response hotspot, '
+                 'Gaussian fit of response vs target position, centre +- sigma)', y=1.0)
+    fig.tight_layout()
+    return _save(fig, save_path)
+
+
+def plot_hotspots(hotspots, targets, save_path=None):
+    """All sessions' hotspots on one FOV frame (same 512 px FOV coordinates), with their sigma circles and
+    each session's targets as dots."""
+    sids = list(hotspots.session_id)
+    scol = session_colours(sids)
+    fig, ax = plt.subplots(figsize=(7.5, 7))
+    for r in hotspots.itertuples():
+        g = targets[targets.session_id == r.session_id]
+        um = g.um_per_px.iloc[0]
+        ax.scatter(g.x_target, g.y_target, s=8, color=scol[r.session_id], alpha=0.35, lw=0)
+        if np.isfinite(r.x0):
+            ax.plot(r.x0, r.y0, '*', ms=18, color=scol[r.session_id], mec='k',
+                    label=f'{r.session_id}: ({r.offset_x_um:+.0f}, {r.offset_y_um:+.0f}) um, sigma {r.sigma_um:.0f} um')
+            ax.add_patch(plt.Circle((r.x0, r.y0), r.sigma_um / um, fill=False, color=scol[r.session_id], ls='--', lw=1.5))
+    ax.plot(hio.FOV_CENTRE, hio.FOV_CENTRE, 'kx', ms=12, mew=2, label='FOV centre')
+    ax.set_xlim(0, 2 * hio.FOV_CENTRE)
+    ax.set_ylim(2 * hio.FOV_CENTRE, 0)
+    ax.set_aspect('equal')
+    ax.set_xlabel('x (px)')
+    ax.set_ylabel('y (px)')
+    ax.legend(frameon=False, fontsize=8, loc='upper center', bbox_to_anchor=(0.5, -0.1))
+    ax.set_title('Response hotspots of all sessions (dots: targets; offsets from the FOV centre)', fontsize=10)
+    fig.tight_layout()
+    return _save(fig, save_path)
+
 
 
 # ---------------------------------------------------------------- 2. reliable targets per phase bin
