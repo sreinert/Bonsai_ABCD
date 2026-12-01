@@ -155,7 +155,94 @@ def load_settings(base_path):
     return ses_settings, rig_settings
 
 
-def load_data(base_path):
+class FrozenClockError(RuntimeError):
+    """The behaviour streams share (almost) a single timestamp because the analog/DAQ clock stopped."""
+
+
+QC_STREAMS = ["experiment-events", "licks", "treadmill-speed", "current-position", "reward", "current-landmark"]
+
+
+def check_stream_integrity(base_path, min_unique_frac=0.05, max_analog_gap_s=5.0, min_analog_s=60.0):
+    """Read-only check of the Bonsai CSV streams of one session, run by load_data before it builds the dataframe.
+
+    Bonsai stamps every stream (events, licks, position, landmarks, rewards, cameras) with the time of
+    the latest NIDAQ analog buffer. If the analog acquisition stops, the analog-data files stay short and
+    every later row of every stream inherits the last buffer time. load_data then drops the duplicate
+    timestamps and silently keeps ~1 row per stream. Example: sub-006 ses-seq8-001 (GoalProgress,
+    2026-11-24) logged 46 buffers (1.02 s) while behaviour ran for ~41 min; 2772 events, 136 rewards
+    and 930 landmark rows all carry t = 1.0228 s.
+
+    Reference values from healthy sessions: every stream has >= 70% distinct timestamps (100% for
+    events, licks, rewards and landmarks) and ends within a second of the analog stream.
+
+    Returns a dict with
+        analog_ok      False if analog-data is missing, ends > max_analog_gap_s before the behaviour
+                       streams, or is shorter than min_analog_s (no barcode/photodiode -> no imaging alignment)
+        clock_frozen   True if any stream with > 50 rows has fewer than min_unique_frac distinct timestamps
+        analog_n_buffers, analog_end_s, streams {name: {rows, unique_frac, end_s}}, warnings [str]
+    """
+    behav = Path(base_path) / "behav"
+    qc = {'analog_ok': True, 'clock_frozen': False, 'analog_n_buffers': 0, 'analog_end_s': None,
+          'streams': {}, 'warnings': []}
+
+    a_csv = sorted((behav / "analog-data").glob("*.csv"))
+    a_bin = sorted((behav / "analog-data").glob("*.bin"))
+    if not a_csv or not a_bin:
+        qc['analog_ok'] = False
+        qc['warnings'].append("analog-data .csv and/or .bin missing")
+    else:
+        a = pd.read_csv(a_csv[0], usecols=[0]).iloc[:, 0]
+        qc['analog_n_buffers'] = len(a)
+        qc['analog_end_s'] = float(a.max()) if len(a) else 0.0
+
+    for s in QC_STREAMS:
+        f = sorted((behav / s).glob("*.csv"))
+        if not f:
+            qc['warnings'].append(f"{s}: missing")
+            continue
+        t = pd.read_csv(f[0], usecols=[0]).iloc[:, 0]
+        info = {'rows': len(t), 'unique_frac': t.nunique() / max(len(t), 1),
+                'end_s': float(t.max()) if len(t) else 0.0}
+        qc['streams'][s] = info
+        if len(t) > 50 and info['unique_frac'] < min_unique_frac:
+            qc['clock_frozen'] = True
+            qc['warnings'].append(f"{s}: {len(t)} rows but only {t.nunique()} distinct timestamps")
+
+    stream_end = max((v['end_s'] for v in qc['streams'].values()), default=0.0)
+    if qc['analog_end_s'] is not None:
+        if stream_end > qc['analog_end_s'] + max_analog_gap_s:
+            qc['analog_ok'] = False
+            qc['warnings'].append(f"analog-data ends at {qc['analog_end_s']:.1f} s, behaviour streams at {stream_end:.1f} s")
+        if qc['analog_end_s'] < min_analog_s:
+            qc['analog_ok'] = False
+            qc['warnings'].append(f"analog-data only {qc['analog_end_s']:.1f} s long ({qc['analog_n_buffers']} buffers)")
+    if qc['clock_frozen']:
+        qc['warnings'].append("timestamps frozen: the DAQ clock stopped, time-based metrics are invalid")
+    return qc
+
+
+def load_data(base_path, strict=True):
+    """Load the Bonsai behaviour streams of one session into a single time-indexed dataframe.
+
+    Runs check_stream_integrity first and prints every problem as a DATA QUALITY WARNING. The QC dict
+    is attached as sess_dataframe.attrs['data_quality'].
+    - Missing/truncated analog data with a working clock: loads as before, 'Buffer' is NaN where absent.
+    - Frozen clock (DAQ stopped, all streams share one timestamp): raises FrozenClockError when
+      strict=True (default), because duplicate-timestamp removal would silently discard almost all rows.
+      Use parse_bonsai_recovery.load_data_frozen_clock to rebuild timing from row order instead, or
+      strict=False to get the (collapsed) dataframe anyway.
+    """
+    qc = check_stream_integrity(base_path)
+    for w in qc['warnings']:
+        print(f"DATA QUALITY WARNING [{Path(base_path).name}]: {w}")
+    if qc['clock_frozen'] and strict:
+        raise FrozenClockError(
+            f"{Path(base_path).name}: behaviour timestamps are frozen (analog/DAQ clock stopped at "
+            f"{qc['analog_end_s'] or float('nan'):.2f} s after {qc['analog_n_buffers']} buffers). "
+            "Time-based metrics cannot be computed from the timestamps. Use "
+            "parse_bonsai_recovery.load_data_frozen_clock(base_path, ses_settings) to reconstruct timing "
+            "from row order, or load_data(..., strict=False) to load the collapsed data anyway.")
+
     events_reader = Csv("behav/experiment-events/*", ["Seconds", "Value"])
     events_data = aeon.load(Path(base_path), events_reader)
 
@@ -171,8 +258,11 @@ def load_data(base_path):
     treadmill_reader = Csv("behav/treadmill-speed/*", ["Seconds", "Value"])
     treadmill_data = aeon.load(Path(base_path), treadmill_reader)
 
-    buffer_reader = Csv("behav/analog-data/*", ["Seconds", "Value"])
-    buffer_data = aeon.load(Path(base_path), buffer_reader)
+    if list((Path(base_path) / "behav/analog-data").glob("*.csv")):
+        buffer_reader = Csv("behav/analog-data/*", ["Seconds", "Value"])
+        buffer_data = aeon.load(Path(base_path), buffer_reader)
+    else:  # no analog CSV: empty Buffer column, the crop below is then skipped
+        buffer_data = pd.DataFrame({'Value': pd.Series(dtype=float)}, index=events_data.index[:0])
 
     if os.path.exists(Path(base_path) / "behav/current-landmark/"):
         
@@ -195,6 +285,20 @@ def load_data(base_path):
     sess_reward_data = rewards_data[~rewards_data.index.duplicated(keep='first')]
     sess_reward_data = sess_reward_data[sess_reward_data['Value'] != 'ManualReward']  # exclude experimenter-triggered rewards
     sess_buffer_data = buffer_data[~buffer_data.index.duplicated(keep='first')]
+
+    # events, rewards and landmarks are 100% distinct in healthy sessions; losing rows here means
+    # rows with identical timestamps were discarded (position/treadmill normally lose ~30%, not checked)
+    dedup_checks = [('events', events_data, sess_events_data), ('rewards', rewards_data, rewards_data[~rewards_data.index.duplicated(keep='first')])]
+    if os.path.exists(Path(base_path) / "behav/current-landmark/"):
+        dedup_checks.append(('landmarks', lm_data, lm_data[~lm_data.index.duplicated(keep='first')]))
+    qc['dedup_lost'] = {}
+    for name, raw, kept in dedup_checks:
+        lost = len(raw) - len(kept)
+        qc['dedup_lost'][name] = lost
+        if len(raw) and lost / len(raw) > 0.01:
+            msg = f"{name}: {lost}/{len(raw)} rows dropped because of duplicate timestamps"
+            qc['warnings'].append(msg)
+            print(f"DATA QUALITY WARNING [{Path(base_path).name}]: {msg}")
 
     if os.path.exists(Path(base_path) / "behav/current-landmark/"):
         sess_data = {
@@ -241,6 +345,7 @@ def load_data(base_path):
     if 'Buffer' in sess_dataframe.columns and not sess_dataframe['Buffer'].isna().all():
         sess_dataframe = sess_dataframe[sess_dataframe['Buffer'] >= 0]
 
+    sess_dataframe.attrs['data_quality'] = qc
     return sess_dataframe
 
 def get_event_parsed(sess_dataframe, ses_settings):
