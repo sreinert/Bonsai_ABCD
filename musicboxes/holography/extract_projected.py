@@ -80,6 +80,13 @@ def extract(mouse, holo_tag, project_root=hio.PROJECT_ROOT, holo_suffix='SR', n_
     if not proj_stat:
         print('stat_projected.npy is empty: every stimulated cell has a holo ROI, nothing to extract')
         return None
+    # A mask mapped (almost) entirely out of the FOV made suite2p's create_neuropil_masks fail with
+    # "zero-size array to reduction operation minimum" (sub-001 holo-002, source ROI 56, under the old
+    # rigid shift). match_rois.py now marks such cells 'out_of_fov'; this catches stale files.
+    tiny = [(int(s['source_roi']), int(s['npix'])) for s in proj_stat if int(s['npix']) < 10]
+    if tiny:
+        raise ValueError(f'Projected masks with < 10 pixels in the FOV (source_roi, npix): {tiny}. '
+                         f'Re-run match_rois.py, which marks these cells out_of_fov.')
     rois = hio.load_rois(paths['plane'])
     if rois['origin'] != 'stat.npy':
         raise FileNotFoundError(f"{paths['plane']} has no stat.npy yet; run suite2p extraction first")

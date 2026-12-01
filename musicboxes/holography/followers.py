@@ -20,6 +20,13 @@ leaving out blank trials starting within null_exclude_s after one of the tested 
 uncertainty is part of the effect size: z_se is a Welch t,
     (mean own - mean blank) / sqrt(var_own / n_own + var_blank / n_blank),
 approximately t-distributed under the null (df = Welch-Satterthwaite).
+Laser failures: trials without photostim light (laser_check.csv, from the eye brightening; see pupil.py)
+are not target trials. Those in the interior of an off block (all but laser_off_rim = 3 trials at each
+end) join the blank trials, since no light reached the brain (holo.laser_off_as_blank); the rims are
+dropped. sub-001 holo-002: 6 laser-on blanks + 223 laser-off trials, so the null there is much larger
+and the per-pair test far more powerful than in sessions with 10 blanks. The within-trial correlation
+(3.) keeps a 10-trial blank control (real blanks topped up at random from the laser-off ones), because
+its z grows with the number of trials and must stay comparable to the stimulated sets.
 
 1. Per-pair test (fol_1_overview, fol_2_examples). For every target x unit pair: amplitudes on the
    target's successful trials vs the unit's null, two-sided Mann-Whitney, BH-FDR over all pairs of the
@@ -270,11 +277,31 @@ def _derangements(n, n_perm, rng):
     return np.array(out)
 
 
+def _blank_control_trials(t_all, n_blank=10, seed=0):
+    """Boolean mask of the blank trials for the trial-correlation control: every real blank trial, topped
+    up to n_blank with laser-off blanks (laser_off_blank, holo.laser_off_as_blank) drawn at random (fixed
+    seed), one set for all targets. The correlation z grows with the number of trials, so the control
+    must have about as many trials as the stimulated sets (a few to 10) and as in sessions with 10
+    blanks; all ~229 laser-off blanks of sub-001 holo-002 would also need a units x trials x trials x lags
+    array of ~7 GB per target."""
+    blank = t_all.is_blank.values.copy()
+    if 'laser_off_blank' not in t_all:
+        return blank
+    lo = t_all.laser_off_blank.values.astype(bool)
+    real = blank & ~lo
+    extra = np.flatnonzero(blank & lo)
+    k = max(n_blank - int(real.sum()), 0)
+    pick = np.random.default_rng(seed).choice(extra, min(k, len(extra)), replace=False) if k else []
+    sel = real.copy()
+    sel[pick] = True
+    return sel
+
+
 def trial_correlation(session, units, traces, trial_set='successful', corr_window=(0, 4), max_lag_s=1.0,
-                      min_corr_trials=5, n_perm=500, seed=0):
-    """trial_set 'successful' / 'failed': the target's own trials of that kind; 'blank': the blank trials
-    (target and unit traces in the same windows, no stimulation), the control for trial-specific shared
-    activity that the shift predictor does not remove."""
+                      min_corr_trials=5, n_perm=500, seed=0, n_blank=10):
+    """trial_set 'successful' / 'failed': the target's own trials of that kind; 'blank': n_blank blank
+    trials (_blank_control_trials; target and unit traces in the same windows, no stimulation), the
+    control for trial-specific shared activity that the shift predictor does not remove."""
     from scipy import fft
     t_all = session['trials']
     fs = session['fs']
@@ -286,12 +313,13 @@ def trial_correlation(session, units, traces, trial_set='successful', corr_windo
     nfft = fft.next_fast_len(2 * L)
     lag_idx = np.r_[nfft - max_lag:nfft, 0:max_lag + 1]
     lags = np.arange(-max_lag, max_lag + 1) / fs
+    blank_sel = _blank_control_trials(t_all, n_blank, seed) if trial_set == 'blank' else None
     rows = []
     for src, tu in unit_of_source.items():
         if src < 0:
             continue
         if trial_set == 'blank':
-            sel = t_all.is_blank
+            sel = blank_sel
         else:
             sel = (t_all.source_roi == src) & t_all.trial.map(succ).eq(trial_set == 'successful')
         on = t_all.onset_frame[sel].values + int(round(corr_window[0] * fs))
@@ -771,8 +799,13 @@ def plot_phase_asymmetry(table, curves, extra, save_path=None):
     return _save(fig, save_path)
 
 
-def run(mouse, holo_tag, source_tag, project_root=hio.PROJECT_ROOT, holo_suffix='SR', show=False):
+def run(mouse, holo_tag, source_tag, project_root=hio.PROJECT_ROOT, holo_suffix='SR', show=False,
+        laser_off_rim=3):
+    """laser_off_rim: laser-off trials (laser_check.csv) away from the rims of their off blocks join the
+    blank trials (holo.laser_off_as_blank); None uses the laser-on blanks only."""
     session = holo.load_holo_session(mouse, holo_tag, source_tag, project_root, holo_suffix)
+    if laser_off_rim is not None and not session['trials_all'].laser_on.all():
+        session = holo.laser_off_as_blank(session, laser_off_rim)
     out, save_dir = session['paths']['output'], session['paths']['analysis']
     resp = pd.read_csv(out / 'target_responses.csv')
     print('Population ...')

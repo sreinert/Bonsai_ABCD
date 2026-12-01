@@ -20,6 +20,9 @@ Produces (saved to analysis/sub-<mouse>/<holo label>/, e.g. .../analysis/sub-001
                           vs mean amplitude, and trial-by-trial heatmaps of example cells across the
                           reliability range
   8_trial_heatmaps        trial-by-trial heatmaps (one row per trial) of every stimulated cell
+  9_phase_coverage        number of reliably stimulated cells (> 3/10 successful trials) per preferred-
+                          phase bin, and the reliable fraction per bin with a permutation
+                          test of reliability vs phase (also target_phase_coverage.csv)
 plus target_responses.csv and target_trial_responses.csv (holo_functions.target_responses) in the
 output folder.
 
@@ -41,6 +44,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import era_brewer
 from ceph_paths import ceph_path
 import musicboxes.holography.holo_io as hio
 import musicboxes.holography.holo_functions as holo
@@ -217,7 +221,7 @@ def plot_response_summary(session, resp, save_path=None):
 
 def plot_alignment_qc(session, save_path=None):
     a = np.load(session['paths']['output'] / 'holo_alignment.npz')
-    t = session['trials']
+    t = session.get('trials_all', session['trials'])          # every train, to compare with the protocol
     protocol, _ = hio.load_stim_protocol(session['paths']['raw_funcimg'])
     fig, axes = plt.subplots(1, 4, figsize=(20, 4))
     ax = axes[0]
@@ -351,6 +355,81 @@ def plot_trial_heatmaps(session, resp, trials_df, ncol=10, save_path=None):
     return _save(fig, save_path)
 
 
+def plot_phase_coverage(resp, phase, n_bins=10, min_success=4, n_perm=10000, save_path=None):
+    """How well the stimulated cells cover goal-progress phase (plot 9_phase_coverage).
+
+    resp: target_responses.csv (holo.target_responses); phase: holo.stim_cells_by_phase. Only targets
+    with a trace and a preferred phase (GP-tuned in the source session) are binned; the others are
+    counted in the title. A target counts as reliably stimulated when it responded in >= min_success
+    of its trials (default 4, i.e. more than 3 of 10; chance is ~0.5 successful trials per cell).
+    Left: number of reliably stimulated cells per phase bin. Right: fraction of the targets in each
+    bin that are reliable, with 95 % Wilson intervals and the session-wide fraction (dashed); this
+    separates "few reliable cells because few were targeted there" from "targets there respond less
+    often". The p value asks whether reliability
+    depends on phase: chi-square statistic of the bin x reliable table against a null made by
+    shuffling the reliable labels across cells (exact for small counts, unlike the chi-square table).
+    """
+    from scipy.stats import chi2_contingency
+    t = resp[resp.n_trials > 0].merge(phase[['source_roi', 'preferred_phase']], on='source_roi', how='left')
+    n_untuned = int(t.preferred_phase.isna().sum())
+    t = t[t.preferred_phase.notna()].copy()
+    t['bin'] = np.floor(t.preferred_phase * n_bins).clip(0, n_bins - 1).astype(int)
+    t['reliable'] = t.n_success >= min_success
+    edges = np.linspace(0, 1, n_bins + 1)
+    centres, width = (edges[:-1] + edges[1:]) / 2, 1 / n_bins
+    count = lambda m: np.bincount(t.bin[m], minlength=n_bins)
+    n_all, n_resp, n_rel = count(np.ones(len(t), bool)), count(t.responsive.values), count(t.reliable.values)
+
+    def stat(rel):
+        tab = np.array([np.bincount(t.bin[rel], minlength=n_bins), np.bincount(t.bin[~rel], minlength=n_bins)])
+        tab = tab[:, tab.sum(0) > 0]
+        return chi2_contingency(tab, correction=False)[0] if tab.shape[1] > 1 and tab.sum(1).all() else 0.0
+
+    rel = t.reliable.values
+    obs = stat(rel)
+    rng = np.random.default_rng(0)
+    null = np.array([stat(rng.permutation(rel)) for _ in range(n_perm)])
+    p_perm = (1 + (null >= obs).sum()) / (n_perm + 1)
+
+    cols = era_brewer.era_brew('Lover1', n=4, brew_type='discrete')
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+    ax = axes[0]
+    ax.bar(centres, n_rel, width * 0.9, color=cols[1])
+    ax.set_xlabel('preferred goal-progress phase (source session)')
+    ax.set_ylabel(f'cells responding in > {min_success - 1} trials')
+    ax.set_xlim(0, 1)
+    ax.yaxis.get_major_locator().set_params(integer=True)
+    ax.set_title(f'{n_rel.sum()}/{len(t)} tuned targets reliable; {int((n_rel > 0).sum())}/{n_bins} phase bins covered'
+                 + (f'\n({n_untuned} targets without a preferred phase not shown)' if n_untuned else ''), fontsize=10)
+    _despine(ax)
+
+    ax = axes[1]
+    has = n_all > 0
+    frac = np.where(has, n_rel / np.maximum(n_all, 1), np.nan)
+    z = 1.96
+    centre = (n_rel + z ** 2 / 2) / (n_all + z ** 2)
+    half = z * np.sqrt(n_rel * (n_all - n_rel) / np.maximum(n_all, 1) + z ** 2 / 4) / (n_all + z ** 2)
+    lo, hi = np.where(has, centre - half, np.nan), np.where(has, centre + half, np.nan)
+    ax.bar(centres, frac, width * 0.9, color=cols[1], alpha=0.8)
+    ax.errorbar(centres[has], frac[has], yerr=[frac[has] - lo[has], hi[has] - frac[has]], fmt='none',
+                ecolor='k', lw=1, capsize=2)
+    ax.axhline(rel.mean(), color=cols[3], ls='--', lw=1)
+    for c, n in zip(centres, n_all):
+        ax.text(c, 1.02, str(n), ha='center', va='bottom', fontsize=7, color='0.4')
+    ax.set_xlabel('preferred goal-progress phase (source session)')
+    ax.set_ylabel(f'fraction of targets responding in > {min_success - 1} trials')
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1.1)
+    ax.set_title(f'reliability vs phase: chi2 = {obs:.1f}, permutation p = {p_perm:.2g}\n(dashed: all tuned targets, {rel.mean():.2f}; numbers: targets per bin)',
+                 fontsize=10, loc='left')
+    _despine(ax)
+    fig.tight_layout()
+    summary = pd.DataFrame({'bin_lo': edges[:-1], 'bin_hi': edges[1:], 'n_targeted': n_all, 'n_responsive': n_resp,
+                            'n_reliable': n_rel, 'frac_reliable': frac, 'ci_lo': lo, 'ci_hi': hi})
+    summary.attrs.update(chi2=obs, p_perm=p_perm, n_untuned=n_untuned)
+    return _save(fig, save_path), summary
+
+
 def run_overview(mouse, holo_tag, source_tag, project_root=hio.PROJECT_ROOT, holo_suffix='SR', save_dir=None,
                  show=False):
     session = holo.load_holo_session(mouse, holo_tag, source_tag, project_root, holo_suffix)
@@ -394,6 +473,9 @@ def run_overview(mouse, holo_tag, source_tag, project_root=hio.PROJECT_ROOT, hol
     figs['reliability'] = plot_reliability(session, resp, trials_df, save_path=_p('7_reliability'))
     print('Plot 8/8: trial heatmaps')
     figs['trial_heatmaps'] = plot_trial_heatmaps(session, resp, trials_df, save_path=_p('8_trial_heatmaps'))
+    print('Plot 9: phase coverage')
+    figs['phase_coverage'], cov = plot_phase_coverage(resp, phase, save_path=_p('9_phase_coverage'))
+    cov.to_csv(session['paths']['output'] / 'target_phase_coverage.csv', index=False)
     print(f'Saved to {save_dir}')
     if show:
         plt.show()

@@ -112,14 +112,22 @@ def ensure_dfof(paths, force=False, f0_floor=1.0):
     return [j[2] for j in jobs]
 
 
-def load_holo_session(mouse, holo_tag, source_tag, project_root=None, holo_suffix='SR', units='dfof'):
+def load_holo_session(mouse, holo_tag, source_tag, project_root=None, holo_suffix='SR', units='dfof',
+                      exclude_laser_off=True):
     """Everything the holo analyses need, in one dict:
 
     dff (n_holo_rois, n_frames), dff_projected (n_projected, n_frames) or None, units, trials
-    (stim_trials.csv), matrix (stim_matrix.npz), frame_times, fs (measured frame rate), stat, iscell,
-    stat_projected, mean_img, mean_img2, match (roi_match_<source>.csv), wheel_speed (deg/s at frames),
-    paths. units: 'dfof' (default; dF/F from ensure_dfof, computed on first use) or 'df' (the
+    (stim_trials.csv), trials_all, matrix (stim_matrix.npz), frame_times, fs (measured frame rate), stat,
+    iscell, stat_projected, mean_img, mean_img2, match (roi_match_<source>.csv), wheel_speed (deg/s at
+    frames), paths. units: 'dfof' (default; dF/F from ensure_dfof, computed on first use) or 'df' (the
     baseline-subtracted, undivided dFF.npy).
+
+    exclude_laser_off (default True): trials is trials_all without the trials in which the photostim
+    laser did not reach the eye (laser_on, from pupil.py's laser_check.csv; sub-001 holo-002 lost 241 of
+    1040 trials to a laser failure). Every analysis reads trials, so they all skip those trains: no own
+    trials of a target, no null / blank trials, no stimulation events in the GLM (that time counts as
+    unstimulated). trials_all keeps every train for checks against the protocol (alignment QC). The
+    `rep` column is not renumbered, so it still counts repeats as scheduled.
     """
     import musicboxes.holography.holo_io as hio
     from musicboxes.holography.stim_table import load_stim_table
@@ -127,7 +135,11 @@ def load_holo_session(mouse, holo_tag, source_tag, project_root=None, holo_suffi
     paths = hio.session_paths(mouse, holo_tag, project_root, holo_suffix)
     out = paths['output']
     a = np.load(out / 'holo_alignment.npz', allow_pickle=True)
-    trials, matrix = load_stim_table(mouse, holo_tag, project_root, holo_suffix)
+    trials_all, matrix = load_stim_table(mouse, holo_tag, project_root, holo_suffix)
+    trials = trials_all
+    if exclude_laser_off and not trials_all.laser_on.all():
+        trials = trials_all[trials_all.laser_on].reset_index(drop=True)
+        print(f'  excluding {int((~trials_all.laser_on).sum())}/{len(trials_all)} laser-off trials (laser_check.csv)')
     rois = hio.load_rois(paths['plane'])
     if units == 'dfof':
         ensure_dfof(paths)
@@ -140,13 +152,46 @@ def load_holo_session(mouse, holo_tag, source_tag, project_root=None, holo_suffi
         'mouse': str(mouse), 'holo_tag': holo_tag, 'source_tag': source_tag, 'paths': paths,
         'dff': np.load(dff_path, mmap_mode='r'), 'units': UNITS[units],
         'dff_projected': np.load(proj) if proj.exists() else None,
-        'trials': trials, 'matrix': matrix, 'frame_times': a['frame_times'], 'fs': 1 / float(a['frame_period']),
+        'trials': trials, 'trials_all': trials_all, 'matrix': matrix, 'frame_times': a['frame_times'], 'fs': 1 / float(a['frame_period']),
         'stat': rois['stat'], 'iscell': rois['iscell'],
         'stat_projected': list(np.load(stat_proj_path, allow_pickle=True)) if stat_proj_path.exists() else [],
         'mean_img': mean_img, 'mean_img2': mean_img2,
         'match': pd.read_csv(out / f'roi_match_{source_tag}.csv'),
         'wheel_speed': a['wheel_speed_frames'],
     }
+
+
+def laser_off_as_blank(session, rim=3):
+    """Copy of session whose trials also contain the laser-off trials from the interior of each off block
+    (laser_check.csv), relabelled as blank trials (condition 'blank', is_blank, no target; column
+    laser_off_blank marks them). No photostim light reached the brain in those trials, which is what a
+    blank trial is, so they enlarge the blank null. The `rim` trials at each end of a block are left out
+    (as well as all laser-on trials), in case the laser was dimming or recovering there; blocks shorter
+    than 2 * rim + 1 contribute nothing.
+
+    Used by followers.py, whose per-pair test takes its null from blank trials only: sub-001 holo-002 has
+    6 laser-on blanks left (4 of 10 fell in the failure), below the test's min_null = 8, while the off
+    blocks (trials 382-420, 427-484, 509-652) give 223 interior trials with rim = 3."""
+    ta = session['trials_all'].sort_values('trial')
+    off = ~ta.laser_on.values
+    x = np.r_[0, off.astype(int), 0]
+    starts, ends = np.flatnonzero(np.diff(x) == 1), np.flatnonzero(np.diff(x) == -1)
+    inner = np.zeros(len(ta), bool)
+    for s, e in zip(starts, ends):
+        inner[s + rim:e - rim] = True
+    add = ta[inner].copy()
+    add['condition'], add['is_blank'], add['source_roi'], add['holo_roi'] = 'blank', True, -1, -1
+    add['status'], add['trace_source'], add['trace_row'] = 'blank', np.nan, -1
+    for c in ('target_x_holo', 'target_y_holo', 'gp_tuned', 'preferred_phase'):
+        if c in add:
+            add[c] = np.nan
+    add['laser_off_blank'] = True
+    t = session['trials'].assign(laser_off_blank=False)
+    s = dict(session)
+    s['trials'] = pd.concat([t, add]).sort_values('trial').reset_index(drop=True)
+    print(f'  {len(add)} laser-off trials (block interiors, rim {rim}) used as blank trials, '
+          f'{int(t.is_blank.sum())} real blank trials')
+    return s
 
 
 def stimulated_cells(session):

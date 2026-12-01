@@ -55,7 +55,7 @@ def build_stim_table(mouse, holo_tag, source_tag, project_root=hio.PROJECT_ROOT,
     t['rep'] = t.groupby('condition').cumcount()
     t['holo_roi'] = t.source_roi.map(match['holo_roi']).fillna(-1).astype(int)
     t['status'] = np.where(t.is_blank, 'blank', t.source_roi.map(match['status']))
-    t['trace_source'] = t.status.map({'matched': 'suite2p', 'projected': 'projected', 'blank': ''})
+    t['trace_source'] = t.status.map({'matched': 'suite2p', 'projected': 'projected', 'out_of_fov': '', 'blank': ''})
     t['trace_row'] = [h if s == 'matched' else proj_rows.get(r, -1) if s == 'projected' else -1
                       for h, s, r in zip(t.holo_roi, t.status, t.source_roi)]
     t['n_stim_frames'] = t.offset_frame - t.onset_frame + 1
@@ -125,9 +125,23 @@ def report(t, stim, n_frames):
 
 
 def load_stim_table(mouse, holo_tag, project_root=hio.PROJECT_ROOT, holo_suffix='SR'):
-    """(stim_trials DataFrame, stim_matrix dict) as written by build_stim_table."""
+    """(stim_trials DataFrame, stim_matrix dict) as written by build_stim_table, plus a laser_on column:
+    from laser_check.csv (pupil.py: eye brightening during the train) when it exists, else True. Merged
+    at load time rather than written into stim_trials.csv so that rebuilding the stim table or redoing
+    the pupil timing never leaves the two out of sync."""
     out = hio.session_paths(mouse, holo_tag, project_root, holo_suffix)['output']
-    return pd.read_csv(out / 'stim_trials.csv'), dict(np.load(out / 'stim_matrix.npz', allow_pickle=True))
+    t = pd.read_csv(out / 'stim_trials.csv')
+    lc = out / 'laser_check.csv'
+    if lc.exists():
+        chk = pd.read_csv(lc)
+        if not np.allclose(chk.onset_time.values, t.sort_values('trial').onset_time.values, atol=1e-3):
+            raise ValueError(f'{lc} does not match stim_trials.csv (onset times differ): rerun pupil.py --no-retrack')
+        t['laser_on'] = t.trial.map(chk.set_index('trial').laser_on).astype(bool)
+    else:
+        print(f'WARNING: {lc.name} missing, treating every trial as laser on. The laser check is a standard '
+              f'step: run python -m musicboxes.holography.pupil {mouse} {holo_tag}')
+        t['laser_on'] = True
+    return t, dict(np.load(out / 'stim_matrix.npz', allow_pickle=True))
 
 
 def stim_frames_for(trials, source_roi=None, holo_roi=None, condition=None):

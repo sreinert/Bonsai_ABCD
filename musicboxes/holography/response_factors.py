@@ -13,7 +13,17 @@ Hypotheses and what is plotted (saved as rf_*.png in analysis/sub-<mouse>/<holo 
   rf_2_fov_position    cells near the FOV border get less laser power. Mean image with every stimulated
                        cell's mask filled by its number of successful trials, and success / response vs the
                        target's distance from the FOV centre and from a fitted response hotspot (2D
-                       Gaussian of response vs target position, fit_power_centre).
+                       Gaussian of response vs target position, fit_power_centre). Also the eye flash
+                       (laser_check.csv, a standard step of pupil.py): the photostim light that scatters to
+                       the eye (iris brightening during the train, mean over the cell's laser-on trials,
+                       eye_flash_per_cell), a readout of the power delivered to each target spot that
+                       involves no neural data: a second FOV map with every mask filled by its cell's
+                       flash, next to the successful-trials map, plus flash vs distance from the FOV
+                       centre and response vs flash. (A Gaussian hotspot fitted to the flash was tried and
+                       dropped: in holo-002 its sigma, 325 px, covered the whole FOV.) sub-001 holo-002: flash falls with distance (rho -0.56 over
+                       cells) and predicts n_success (rho 0.33) about as well as distance; within a cell
+                       the trial-to-trial flash does not predict success (permutation p = 0.54), so it
+                       reflects the spot's power, not trial-to-trial laser fluctuations.
   rf_3_motion          brain motion in failed trials moves the cell away from the fixed spiral target.
                        Per own trial: running speed (|wheel|, -1..+2 s), rigid registration displacement
                        during the train (|(xoff, yoff) - session median|, suite2p ops; registration was
@@ -73,11 +83,13 @@ def load_responses(session):
 
 
 def cell_mask(session, source_roi):
-    """stat entry (ypix, xpix) of a stimulated cell in the holo FOV: holo ROI or projected mask."""
+    """stat entry (ypix, xpix) of a stimulated cell in the holo FOV: holo ROI or projected mask. None for
+    cells without a mask ('out_of_fov' in match_rois: the warped source mask lies mostly outside the FOV,
+    so there is no projected mask and no trace)."""
     c = holo.stimulated_cells(session).set_index('source_roi').loc[source_roi]
     if c.status == 'matched':
         return session['stat'][c.holo_roi]
-    return next(p for p in session['stat_projected'] if int(p['source_roi']) == source_roi)
+    return next((p for p in session['stat_projected'] if int(p['source_roi']) == source_roi), None)
 
 
 def _all_mask_pixels(session):
@@ -85,6 +97,18 @@ def _all_mask_pixels(session):
     for s in list(session['stat']) + list(session['stat_projected']):
         m[s['ypix'], s['xpix']] = True
     return m
+
+
+def eye_flash_per_cell(session):
+    """Mean eye flash (laser_check.csv iris_bump) over each stimulated cell's trials in session['trials']
+    (laser-on only after load_holo_session), as a Series indexed by source_roi."""
+    path = session['paths']['output'] / 'laser_check.csv'
+    if not path.exists():
+        raise FileNotFoundError(f'{path} missing: run python -m musicboxes.holography.pupil {session["mouse"]} '
+                                f'{session["holo_tag"]} (the laser check is part of every session)')
+    lc = pd.read_csv(path).set_index('trial')
+    t = session['trials'][~session['trials'].is_blank]
+    return t.assign(flash=t.trial.map(lc.iris_bump)).groupby('source_roi').flash.mean()
 
 
 def cell_features(session, resp, annulus_px=(2, 8)):
@@ -96,6 +120,8 @@ def cell_features(session, resp, annulus_px=(2, 8)):
     rows = []
     for c in holo.stimulated_cells(session).itertuples():
         s = cell_mask(session, c.source_roi)
+        if s is None:  # out_of_fov: no mask or trace, features stay NaN (n_trials = 0, excluded downstream)
+            continue
         m = np.zeros(shape, bool)
         m[s['ypix'], s['xpix']] = True
         ring = ndimage.binary_dilation(m, iterations=annulus_px[1]) & ~ndimage.binary_dilation(m, iterations=annulus_px[0])
@@ -113,6 +139,7 @@ def cell_features(session, resp, annulus_px=(2, 8)):
                      'target_to_cell_px': np.hypot(tg.target_x_holo - np.mean(s['xpix']),
                                                    tg.target_y_holo - np.mean(s['ypix']))})
     f = pd.DataFrame(rows)
+    f['eye_flash'] = f.source_roi.map(eye_flash_per_cell(session))
     return resp.merge(f, on='source_roi', how='left')
 
 
@@ -195,34 +222,47 @@ def fit_power_centre(cells, col='amp_mean'):
     return dict(zip(['x0', 'y0', 'sigma', 'A', 'c'], popt))
 
 
-def plot_fov_position(session, cells, save_path=None):
-    ok = cells[cells.n_trials > 0].copy()
-    fit = fit_power_centre(ok)
-    ok['dist_fit_centre'] = np.hypot(ok.x_target - fit['x0'], ok.y_target - fit['y0'])
+def _fov_map(fig, ax, session, cells, values, cmap, norm, label, title):
+    """Mean image with every cell's mask filled by its value (cells: rows with source_roi, x, y)."""
     shape = session['mean_img'].shape
-    cmap, norm = holo.colormap(), _succ_norm(int(ok.n_trials.max()))
     fill = np.full(shape + (4,), 0.0)
-    for c in ok.itertuples():
-        s = cell_mask(session, c.source_roi)
-        fill[s['ypix'], s['xpix']] = cmap(norm(c.n_success), alpha=0.85)
-    fig = plt.figure(figsize=(17, 7))
-    gs = fig.add_gridspec(2, 3, width_ratios=[2.2, 1, 1])
-    ax = fig.add_subplot(gs[:, 0])
+    for c, v in zip(cells.itertuples(), values):
+        if np.isfinite(v):
+            s = cell_mask(session, c.source_roi)
+            fill[s['ypix'], s['xpix']] = cmap(norm(v), alpha=0.85)
     ax.imshow(session['mean_img'], cmap='gray', clim=holo.display_range(session['mean_img']))
     ax.imshow(fill)
-    for c in ok.itertuples():
+    for c in cells.itertuples():
         ax.text(c.x, c.y, str(c.source_roi), fontsize=4, color='w', ha='center', va='center')
     ax.plot(shape[1] / 2, shape[0] / 2, 'x', color='w', ms=8)
-    ax.plot(fit['x0'], fit['y0'], '*', color='w', ms=12)
-    ax.add_patch(plt.Circle((fit['x0'], fit['y0']), abs(fit['sigma']), fill=False, color='w', ls='--', lw=0.8))
     ax.set_xlim(0, shape[1])
     ax.set_ylim(shape[0], 0)
     ax.set_axis_off()
-    fig.colorbar(plt.cm.ScalarMappable(norm, cmap), ax=ax, fraction=0.04, label='successful trials')
-    ax.set_title('stimulated cells coloured by successful trials\n(x = FOV centre, * and dashed circle = fitted '
-                 'response hotspot, centre +- sigma)', fontsize=10)
+    fig.colorbar(plt.cm.ScalarMappable(norm, cmap), ax=ax, fraction=0.04, label=label)
+    ax.set_title(title, fontsize=10)
+
+
+def plot_fov_position(session, cells, save_path=None):
+    from matplotlib.colors import Normalize
+    ok = cells[cells.n_trials > 0].copy()
+    fit = fit_power_centre(ok)
+    ok['dist_fit_centre'] = np.hypot(ok.x_target - fit['x0'], ok.y_target - fit['y0'])
+    cmap, norm = holo.colormap(), _succ_norm(int(ok.n_trials.max()))
+    fig = plt.figure(figsize=(30, 7))
+    gs = fig.add_gridspec(2, 5, width_ratios=[2.2, 2.2, 1, 1, 1])
+    ax = fig.add_subplot(gs[:, 0])
+    _fov_map(fig, ax, session, ok, ok.n_success.values, cmap, norm, 'successful trials',
+             'stimulated cells coloured by successful trials\n(x = FOV centre, * and dashed circle = fitted '
+             'response hotspot, centre +- sigma)')
+    ax.plot(fit['x0'], fit['y0'], '*', color='w', ms=12)
+    ax.add_patch(plt.Circle((fit['x0'], fit['y0']), abs(fit['sigma']), fill=False, color='w', ls='--', lw=0.8))
+    ax = fig.add_subplot(gs[:, 1])
+    lo, hi = np.nanpercentile(ok.eye_flash, [2, 98])
+    _fov_map(fig, ax, session, ok, ok.eye_flash.values, cmap, Normalize(lo, hi), 'eye flash (iris brightening)',
+             'stimulated cells coloured by their eye flash\n(stimulation light reaching the eye, mean over the '
+             'cell\'s laser-on trials; no neural data)')
     for i, (col, lab) in enumerate((('n_success', 'successful trials'), ('amp_mean', 'mean own response (dF/F)'))):
-        ax = fig.add_subplot(gs[i, 1])
+        ax = fig.add_subplot(gs[i, 2])
         ax.scatter(ok.target_dist_centre_px, ok[col], s=14, c=ok.n_success, cmap=cmap, norm=norm)
         rho, p = stats.spearmanr(ok.target_dist_centre_px, ok[col])
         ax.set_title(f'Spearman rho={rho:.2f}, p={p:.2g}', fontsize=9)
@@ -230,7 +270,7 @@ def plot_fov_position(session, cells, save_path=None):
         ax.set_ylabel(lab)
         _despine(ax)
     # success by radial bin and by x / y separately (power can fall off anisotropically)
-    ax = fig.add_subplot(gs[0, 2])
+    ax = fig.add_subplot(gs[0, 3])
     bins = np.arange(0, ok.target_dist_centre_px.max() + 40, 40)
     which = np.digitize(ok.target_dist_centre_px, bins) - 1
     frac = [ok.n_success[which == i].mean() if (which == i).any() else np.nan for i in range(len(bins) - 1)]
@@ -241,13 +281,30 @@ def plot_fov_position(session, cells, save_path=None):
     ax.set_xlabel('target distance from FOV centre (px)')
     ax.set_ylabel('mean successful trials')
     _despine(ax)
-    ax = fig.add_subplot(gs[1, 2])
+    ax = fig.add_subplot(gs[1, 3])
     ax.scatter(ok.dist_fit_centre, ok.n_success, s=14, c=ok.n_success, cmap=cmap, norm=norm)
     rho, p = stats.spearmanr(ok.dist_fit_centre, ok.n_success)
     ax.set_title(f"hotspot ({fit['x0']:.0f}, {fit['y0']:.0f}), sigma {abs(fit['sigma']):.0f} px; "
                  f"rho={rho:.2f} (in-sample)", fontsize=9)
     ax.set_xlabel('target distance from fitted hotspot (px)')
     ax.set_ylabel('successful trials')
+    _despine(ax)
+    # eye flash: light reaching the eye per target spot, independent of the neural data
+    ax = fig.add_subplot(gs[0, 4])
+    ax.scatter(ok.target_dist_centre_px, ok.eye_flash, s=14, c=ok.n_success, cmap=cmap, norm=norm)
+    rho, p = stats.spearmanr(ok.target_dist_centre_px, ok.eye_flash, nan_policy='omit')
+    ax.set_title(f'eye flash vs distance: rho={rho:.2f}, p={p:.2g}', fontsize=9)
+    ax.set_xlabel('target distance from FOV centre (px)')
+    ax.set_ylabel('eye flash (iris brightening,\nmean over the cell\'s trials)')
+    _despine(ax)
+    ax = fig.add_subplot(gs[1, 4])
+    ax.scatter(ok.eye_flash, ok.amp_mean, s=14, c=ok.n_success, cmap=cmap, norm=norm)
+    rho, p = stats.spearmanr(ok.eye_flash, ok.amp_mean, nan_policy='omit')
+    rho2, p2 = stats.spearmanr(ok.eye_flash, ok.n_success, nan_policy='omit')
+    ax.set_title(f'eye flash vs response: rho={rho:.2f}, p={p:.2g}\n'
+                 f'vs successful trials: rho={rho2:.2f}, p={p2:.2g}', fontsize=9)
+    ax.set_xlabel('eye flash')
+    ax.set_ylabel('mean own response (dF/F)')
     _despine(ax)
     fig.tight_layout()
     return _save(fig, save_path)
@@ -356,7 +413,7 @@ def plot_adaptation(trials, save_path=None):
 
 
 CELL_FACTORS = ['red_mean', 'red_contrast', 'green_mean', 'green_contrast', 'n_pix', 'target_dist_centre_px',
-                'target_to_cell_px', 'speed', 'disp_train', 'disp_max', 'corr_train', 'red_ratio']
+                'target_to_cell_px', 'eye_flash', 'speed', 'disp_train', 'disp_max', 'corr_train', 'red_ratio']
 
 
 def cell_factor_table(cells, trials):

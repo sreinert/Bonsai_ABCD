@@ -391,7 +391,7 @@ def write_nwb(paths, mouse, source_tag, data, trials, force=False):
             'offset_frame': 'frame containing the end of the last pulse', 'power_V': 'Aimbot power setting',
             'target_x': f'target x in {source_tag} pixels', 'target_y': f'target y in {source_tag} pixels'}
     if 'holo_roi' in trials:
-        cols.update({'holo_roi': 'matched holo ROI (-1 none)', 'status': 'matched / projected / blank',
+        cols.update({'holo_roi': 'matched holo ROI (-1 none)', 'status': 'matched / projected / out_of_fov / blank',
                      'target_x_holo': 'target x in holo pixels', 'target_y_holo': 'target y in holo pixels'})
     for c, d in cols.items():
         ti.add_column(c, d)
