@@ -20,7 +20,7 @@ from pynwb import NWBHDF5IO
 np.set_printoptions(suppress=True, precision=2)
 
 sys.path.append(os.path.abspath(os.path.join(os.getcwd(), '..')))
-import parse_nwb_functions as parse_nwb_functions
+import preprocessing.parse_nwb_functions as parse_nwb_functions
 importlib.reload(parse_nwb_functions)
 
 '''This is a copy of parse_bonsai_functions with new functions added.'''
@@ -339,8 +339,25 @@ def get_event_parsed(sess_dataframe, ses_settings, threshold='below'):
 
     if len(reward_seq) == 3:
         # ABB: get rid of first event if needed otherwise keep the order the same
-        if release_positions[0] < 2:
-            release_df = release_df[1:]
+        if len(np.where(reward_seq == 0)[0]) == 1:
+            if release_positions[0] < 2:
+                release_df = release_df[1:]
+        elif len(np.where(reward_seq == 0)[0]) == 2:
+            # estimate_lm_events may prepend a synthetic landmark when the
+            # recorded stream starts after position zero.  Its time index is
+            # NaT and its dataframe index points at an unrelated early
+            # position, so it must not be treated as the first A in AAB.
+            if len(release_df) and pd.isna(release_df.index[0]):
+                release_df = release_df.iloc[1:]
+            # Legacy cohort-1 AAB recordings have no initial corridor offset
+            # and can contain a spurious first landmark near position zero.
+            # Removing it restores the retained A2, B, A1 phase used by the
+            # cohort-1 A/B splitting logic.
+            elif (
+                ses_settings.get('initialCorridorOffset', 0) <= 0
+                and release_positions[0] < 2
+            ):
+                release_df = release_df.iloc[1:]
     
     return lick_position, lick_times, reward_times, reward_positions, release_df
 
@@ -813,11 +830,14 @@ def find_all_A_B_distance_and_positions(sess_dataframe, ses_settings):
         if np.any((reward_positions > pos) & (reward_positions <= pos + lm_size)):
             rewarded_A1_positions.append(pos)
         
-    # Find distances between A1 and the following As and Bs 
-    A_A_diff = np.zeros((len(rewarded_A1_positions) - 1, num_As))
-    A_B_diff = np.zeros((len(rewarded_A1_positions) - 1, num_Bs))
-    A_positions = np.zeros((len(rewarded_A1_positions) - 1, num_As))
-    B_positions = np.zeros((len(rewarded_A1_positions) - 1, num_Bs))
+    # A distance interval requires two rewarded A1 anchors. Sessions with zero
+    # or one rewarded A1 can still contribute landmark lick counts, but they
+    # cannot contribute reward-anchored distances.
+    num_intervals = max(len(rewarded_A1_positions) - 1, 0)
+    A_A_diff = np.zeros((num_intervals, num_As))
+    A_B_diff = np.zeros((num_intervals, num_Bs))
+    A_positions = np.zeros((num_intervals, num_As))
+    B_positions = np.zeros((num_intervals, num_Bs))
     
     for i, pos in enumerate(rewarded_A1_positions[:-1]):
         # Keep As from current A1 (or reward) up to the next A1
@@ -2549,8 +2569,12 @@ def get_A_B_landmarks(sess_dataframe, ses_settings):
             if A_landmarks[0] == 0:
                 A_landmarks[0] = 2
         elif len(A_landmarks) == 2:   # AAB
-            sorting = False
-            if A_landmarks[0] == 0:
+            # Cohort 2 records the genuine first landmark when the corridor
+            # has an initial offset, so its stream starts A1, A2, B. Without
+            # that offset the retained cohort-1 stream starts A2, B, A1.
+            has_initial_offset = ses_settings.get('initialCorridorOffset', 0) > 0
+            if A_landmarks[0] == 0 and not has_initial_offset:
+                sorting = False
                 seq1 = list(range(2, len(lm_idx), len(reward_seq)))
                 seq2 = list(range(0, len(lm_idx), len(reward_seq)))
                 
@@ -2601,9 +2625,13 @@ def get_A_B_splits(A_landmarks, B_landmarks, ses_settings):
             B1 = B_landmarks[::2]
             B2 = B_landmarks[1::2]
         elif len(np.where(reward_seq == 0)[0]) == 2:
-            # note for AAB the first lm is A2
-            A1 = A_landmarks[1::2]
-            A2 = A_landmarks[::2]
+            if ses_settings.get('initialCorridorOffset', 0) > 0:
+                A1 = A_landmarks[::2]
+                A2 = A_landmarks[1::2]
+            else:
+                # Without an initial offset, the retained stream starts A2.
+                A1 = A_landmarks[1::2]
+                A2 = A_landmarks[::2]
             B1 = B_landmarks
 
     elif len(reward_seq) == 4:
@@ -2642,6 +2670,49 @@ def get_num_A_B(sess_dataframe, ses_settings):
 
     return num_As, num_Bs
 
+def _find_sequence_start(all_positions, target_positions, atol=0.1):
+    """Align the first parsed A landmark with the sequence-event stream."""
+    all_positions = np.asarray(all_positions, dtype=float)
+    target_positions = np.asarray(target_positions, dtype=float)
+
+    if target_positions.size == 0:
+        raise ValueError('No A landmark positions were parsed.')
+    if all_positions.size == 0:
+        raise ValueError('No sequence-event positions were recorded.')
+    if not np.isfinite(target_positions[0]):
+        raise ValueError('The first parsed A landmark position is not finite.')
+
+    finite_positions = np.isfinite(all_positions)
+    matches = np.flatnonzero(
+        finite_positions
+        & np.isclose(
+            all_positions, target_positions[0], atol=atol, rtol=0
+        )
+    )
+    if matches.size:
+        return int(matches[0])
+
+    finite_indices = np.flatnonzero(finite_positions)
+    if finite_indices.size == 0:
+        raise ValueError('All recorded sequence-event positions are non-finite.')
+    nearest_index = int(
+        finite_indices[
+            np.argmin(
+                np.abs(all_positions[finite_indices] - target_positions[0])
+            )
+        ]
+    )
+    nearest_error = abs(
+        all_positions[nearest_index] - target_positions[0]
+    )
+    raise ValueError(
+        'Could not align the first A landmark with the sequence-event stream. '
+        f'Target position={target_positions[0]:.3f}; '
+        f'nearest event difference={nearest_error:.3f}; '
+        f'tolerance={atol:.3f}.'
+    )
+
+
 def get_omissions(sess_dataframe, ses_settings):
     '''Find which As were omitted'''
     # TODO incorporate into estimation of target positions if there are multiple types of trials
@@ -2652,7 +2723,7 @@ def get_omissions(sess_dataframe, ses_settings):
     all_positions = sess_dataframe['Position'].values[sess_dataframe['Sequence_Position'].notna()]
 
     target_id, distractor_id, target_positions, distractor_positions, lm_id, lm_id_sequence = find_targets_distractors(sess_dataframe, ses_settings)
-    seq_start = np.where(target_positions[0] == all_positions)[0][0]
+    seq_start = _find_sequence_start(all_positions, target_positions)
     all_events = all_events[seq_start:]
     all_positions = all_positions[seq_start:]
 
@@ -2680,7 +2751,7 @@ def get_misses(sess_dataframe, ses_settings):
 
     target_id, distractor_id, target_positions, distractor_positions, lm_id, lm_id_sequence = find_targets_distractors(sess_dataframe, ses_settings)
 
-    seq_start = np.where(target_positions[0] == all_positions)[0][0]
+    seq_start = _find_sequence_start(all_positions, target_positions)
     all_events = all_events[seq_start:]
     all_positions = all_positions[seq_start:]
 
@@ -2741,8 +2812,12 @@ def find_targets_distractors(sess_dataframe, ses_settings):
             distractor_id = np.atleast_1d(lm_id[len(target_idx):])
             target_id = np.atleast_1d(lm_id[0:len(target_idx)])
         elif len(target_idx) == 2:
-            distractor_id = np.atleast_1d(lm_id[-1] - 1)
-            target_id = [lm_id[target_idx[0]], lm_id[target_idx[1]] + 1]
+            if ses_settings.get('initialCorridorOffset', 0) > 0:
+                target_id = lm_id[target_idx]
+                distractor_id = lm_id[distractor_idx]
+            else:
+                distractor_id = np.atleast_1d(lm_id[-1] - 1)
+                target_id = [lm_id[target_idx[0]], lm_id[target_idx[1]] + 1]
     
     A_landmarks, B_landmarks, A_idx, B_idx = get_A_B_landmarks(sess_dataframe, ses_settings)
 

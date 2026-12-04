@@ -176,10 +176,15 @@ class Session():
             release_df = release_df[1:]
 
         elif self.sequence == 'AAB':
-            # Without a corridor offset, VR can log a faulty initial landmark
-            # near position zero. Cohort-2 sessions with an initial offset have
-            # a genuine first landmark, which starts the cycle at A1.
-            if not self.has_initial_corridor_offset and release_positions[0] < 2:
+            # estimate_lm_events can prepend a synthetic landmark when the
+            # recorded stream begins after position zero. Its NaT timestamp is
+            # the reliable marker; the associated dataframe index can point to
+            # an unrelated early position even in cohort-2 offset sessions.
+            if len(release_df) and pd.isna(release_df.index[0]):
+                release_df = release_df.iloc[1:]
+            # Preserve the legacy cohort-1 fallback for old recordings that
+            # do not carry the NaT marker.
+            elif not self.has_initial_corridor_offset and release_positions[0] < 2:
                 release_df = release_df[1:]
         
         return lick_position, lick_times, reward_times, reward_positions, release_df
@@ -449,6 +454,66 @@ class Session():
         
         return A1, A2, B1, B2, B3
 
+    def get_abab_structural_visits(self):
+        """Return structural A/B roles and omitted-A status for ABAB visits.
+
+        Structural roles come from :meth:`get_A_B_splits`, independently of
+        whether reward was delivered on a particular visit.  Consequently an
+        A-phase visit with ``Sequence_Position == -1`` remains labelled A and
+        is explicitly marked as an omission.  This is the canonical omission
+        definition shared by behavioural and neural analyses.
+        """
+        if self.sequence != 'ABAB':
+            raise ValueError(
+                'get_abab_structural_visits requires an ABAB session'
+            )
+
+        _, _, _, _, release_df = self.get_event_parsed()
+        release_indices = np.asarray(
+            release_df['Index'].to_numpy(), dtype=int
+        )
+        # ``release_df['Position']`` is the recorded landmark coordinate
+        # (LM_Position).  The mouse's instantaneous Position at the same row
+        # is typically about 1.5 VR units away and must not be used to match
+        # this stream to landmark-visit tables.
+        landmark_positions = release_df['Position'].to_numpy(dtype=float)
+        mouse_positions = self.dataframe['Position'].to_numpy()[
+            release_indices
+        ]
+        sequence_position = self.dataframe[
+            'Sequence_Position'
+        ].to_numpy()[release_indices]
+        if not np.all(np.isin(sequence_position, [-1, 0])):
+            raise ValueError(
+                'ABAB visits must use Sequence_Position -1 or 0'
+            )
+
+        A1, A2, B1, B2, B3 = self.get_A_B_splits()
+        if any(len(values) for values in (A2, B2, B3)):
+            raise ValueError('ABAB parsing unexpectedly produced subtypes')
+        a_visits = np.asarray(A1, dtype=int)
+        b_visits = np.asarray(B1, dtype=int)
+        expected = np.arange(len(release_indices), dtype=int)
+        classified = np.sort(np.concatenate([a_visits, b_visits]))
+        if not np.array_equal(classified, expected):
+            raise ValueError(
+                'Structural A/B visit indices do not cover the event stream'
+            )
+
+        labels = np.full(len(release_indices), '', dtype='<U1')
+        labels[a_visits] = 'A'
+        labels[b_visits] = 'B'
+        omitted_a = np.zeros(len(release_indices), dtype=bool)
+        omitted_a[a_visits] = sequence_position[a_visits] == -1
+        return pd.DataFrame({
+            'structural_visit': expected,
+            'LM_Position': landmark_positions,
+            'Mouse_Position': mouse_positions.astype(float),
+            'Sequence_Position': sequence_position.astype(float),
+            'label': labels,
+            'omitted_A': omitted_a,
+        })
+
     def find_A_B_distance_and_positions(self, rewarded_As=False):
         '''Find the positions of As (either rewarded or not) and the consecutive Bs and the distance between them'''
         
@@ -532,11 +597,13 @@ class Session():
             if np.any((reward_positions > pos) & (reward_positions <= pos + self.lm_size)):
                 rewarded_A1_positions.append(pos)
             
-        # Find distances between A1 and the following As and Bs 
-        A_A_diff = np.zeros((len(rewarded_A1_positions) - 1, num_As))
-        A_B_diff = np.zeros((len(rewarded_A1_positions) - 1, num_Bs))
-        A_positions = np.zeros((len(rewarded_A1_positions) - 1, num_As))
-        B_positions = np.zeros((len(rewarded_A1_positions) - 1, num_Bs))
+        # A distance interval requires two rewarded A1 anchors. Sessions with
+        # fewer anchors still contribute lick counts, but no distances.
+        num_intervals = max(len(rewarded_A1_positions) - 1, 0)
+        A_A_diff = np.zeros((num_intervals, num_As))
+        A_B_diff = np.zeros((num_intervals, num_Bs))
+        A_positions = np.zeros((num_intervals, num_As))
+        B_positions = np.zeros((num_intervals, num_Bs))
         
         for i, pos in enumerate(rewarded_A1_positions[:-1]):
             # Keep As from current A1 (or reward) up to the next A1
@@ -1419,7 +1486,6 @@ class ABCD_Session():
                 lm_entry = np.unique(session['position'][correct_entry_indices])
                 lm_exit = np.unique(session['position'][correct_exit_indices])
 
-            print(lm_entry)
             assert len(lm_entry) == num_releases, (
                 'Something is wrong with the landmark entries: '
                 f'found {len(lm_entry)} PD entries for {num_releases} odour releases'
@@ -1631,20 +1697,25 @@ class ABCD_Session():
         
     def get_lms_visited(self, session):
         # Calculate number of landmarks visited
-        if len(np.where(session['landmarks'][:,0] < session['position'][-1])[0]) != len(np.where(session['landmarks'][:,-1] < session['position'][-1])[0]):
+        incomplete_final_landmark = (
+            len(np.where(session['landmarks'][:, 0] < session['position'][-1])[0])
+            != len(np.where(session['landmarks'][:, -1] < session['position'][-1])[0])
+        )
+        if incomplete_final_landmark:
             num_lms = len(session['landmarks']) - 1 # session ended before mouse exited last lm entered
         else:
             num_lms = len(session['landmarks'])  
 
         if self.world == 'stable':
-            all_lms = np.array([])  # landmark ids
+            full_lms = np.array([])  # landmark ids
             for i in range(session['num_laps'] + 1):
-                all_lms = np.append(all_lms, session['lm_ids'])
-            all_lms = all_lms.astype(int)[:num_lms]
+                full_lms = np.append(full_lms, session['lm_ids'])
+            full_lms = full_lms.astype(int)
             
         elif self.world == 'random':
-            all_lms = self.get_random_lm_sequence()
-            all_lms = all_lms[:num_lms]
+            full_lms = self.get_random_lm_sequence()
+
+        all_lms = full_lms[:num_lms]
             
         all_landmarks = session['landmarks']  
         for i in range(1, session['num_laps']):  
@@ -1656,8 +1727,176 @@ class ABCD_Session():
 
         session['all_landmarks'] = all_landmarks
         session['all_lms'] = all_lms
+        session['incomplete_final_landmark'] = None
+        if (
+            incomplete_final_landmark
+            and num_lms < len(session['landmarks'])
+            and num_lms < len(full_lms)
+        ):
+            session['incomplete_final_landmark'] = {
+                'visit': int(num_lms),
+                'landmark_id': int(full_lms[num_lms]),
+                'bounds': np.asarray(
+                    session['landmarks'][num_lms], dtype=float
+                ).copy(),
+            }
 
         return session
+
+    def get_landmark_visit_table(
+        self,
+        session,
+        include_incomplete_final_entry=True,
+        match_tolerance=1.0,
+    ):
+        """Return complete visits plus an optional final entry-only visit.
+
+        ``session['all_landmarks']`` deliberately contains only landmarks with
+        both an entry and an exit.  When a recording ends inside the final
+        landmark, this method retains that landmark as an entry-only visit
+        without inventing an exit frame.  Recorded landmark-event metadata are
+        matched in visit order after detecting whether ``LM_Position`` stores
+        landmark centres, starts, or ends.
+        """
+        if 'all_landmarks' not in session or 'all_lms' not in session:
+            raise KeyError(
+                'Run get_lms_visited(session) before requesting visit data'
+            )
+
+        entry_frames, exit_frames = self.get_lm_entry_exit(session)
+        rows = []
+        for visit, (bounds, landmark_id, entry, exit_) in enumerate(zip(
+            session['all_landmarks'],
+            session['all_lms'],
+            entry_frames,
+            exit_frames,
+        )):
+            rows.append({
+                'visit': visit,
+                'landmark_id': int(landmark_id),
+                'start_position': float(bounds[0]),
+                'end_position': float(bounds[1]),
+                'centre_position': float(np.mean(bounds)),
+                'entry_frame': int(entry),
+                'exit_frame': int(exit_),
+                'complete': True,
+            })
+
+        incomplete = session.get('incomplete_final_landmark')
+        if include_incomplete_final_entry and incomplete is not None:
+            bounds = np.asarray(incomplete['bounds'], dtype=float)
+            search_start = int(exit_frames[-1] + 1) if len(exit_frames) else 0
+            candidates = np.flatnonzero(
+                session['position'][search_start:] >= bounds[0]
+            )
+            if candidates.size == 0:
+                raise ValueError(
+                    'The incomplete final landmark has no observed entry frame'
+                )
+            entry = search_start + int(candidates[0])
+            rows.append({
+                'visit': int(incomplete['visit']),
+                'landmark_id': int(incomplete['landmark_id']),
+                'start_position': float(bounds[0]),
+                'end_position': float(bounds[1]),
+                'centre_position': float(np.mean(bounds)),
+                'entry_frame': entry,
+                'exit_frame': pd.NA,
+                'complete': False,
+            })
+
+        visits = pd.DataFrame(rows)
+        if visits.empty:
+            return visits
+        visits['exit_frame'] = visits['exit_frame'].astype('Int64')
+
+        required_event_columns = {
+            'LM_Count', 'LM_Position', 'Sequence_Position'
+        }
+        if required_event_columns.issubset(self.dataframe.columns):
+            event_mask = (
+                self.dataframe['LM_Count'].notna()
+                & (self.dataframe['LM_Count'] >= 0)
+            )
+            events = self.dataframe.loc[
+                event_mask,
+                ['LM_Count', 'LM_Position', 'Sequence_Position'],
+            ].dropna(subset=['LM_Position', 'Sequence_Position']).reset_index(
+                drop=True
+            )
+            if len(events) != len(visits):
+                raise ValueError(
+                    f'Recorded landmark events ({len(events)}) do not match '
+                    f'observed landmark entries ({len(visits)})'
+                )
+
+            recorded = events['LM_Position'].to_numpy(dtype=float)
+            centres = visits['centre_position'].to_numpy(dtype=float)
+            half_size = self.lm_size / 2
+            conventions = {
+                'centre': recorded,
+                'start': recorded + half_size,
+                'end': recorded - half_size,
+            }
+            errors = {
+                name: np.abs(values - centres)
+                for name, values in conventions.items()
+            }
+            convention = min(
+                errors, key=lambda name: np.nanmax(errors[name])
+            )
+            match_error = errors[convention]
+            if np.any(match_error > match_tolerance):
+                raise ValueError(
+                    'Landmark-event matching remains ambiguous after testing '
+                    f'centre/start/end conventions: max error '
+                    f'{np.nanmax(match_error):.3f}'
+                )
+            visits = pd.concat([visits, events], axis=1)
+            visits['event_position_convention'] = convention
+            visits['event_match_error'] = match_error
+
+        session['landmark_visit_table'] = visits
+        return visits
+
+    def get_inter_landmark_transitions(
+        self,
+        session,
+        include_incomplete_final_entry=True,
+        match_tolerance=1.0,
+    ):
+        """Return exit-to-next-entry intervals without fabricating exits."""
+        visits = self.get_landmark_visit_table(
+            session,
+            include_incomplete_final_entry=include_incomplete_final_entry,
+            match_tolerance=match_tolerance,
+        )
+        rows = []
+        for origin_index in range(len(visits) - 1):
+            origin = visits.iloc[origin_index]
+            destination = visits.iloc[origin_index + 1]
+            if pd.isna(origin['exit_frame']):
+                continue
+            start_frame = int(origin['exit_frame']) + 1
+            end_frame = int(destination['entry_frame'])
+            if end_frame <= start_frame:
+                continue
+            row = {
+                'start_visit': int(origin['visit']),
+                'end_visit': int(destination['visit']),
+                'origin_landmark_id': int(origin['landmark_id']),
+                'destination_landmark_id': int(destination['landmark_id']),
+                'start_frame': start_frame,
+                'end_frame': end_frame,
+                'duration_frames': end_frame - start_frame,
+                'destination_complete': bool(destination['complete']),
+            }
+            for column in ('Sequence_Position', 'LM_Count', 'LM_Position'):
+                if column in visits:
+                    row[f'origin_{column}'] = origin[column]
+                    row[f'destination_{column}'] = destination[column]
+            rows.append(row)
+        return pd.DataFrame(rows)
 
     def get_reward_idx(self, session):
         '''Get the data indices where rewards were delivered'''

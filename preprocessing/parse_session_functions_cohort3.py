@@ -18,7 +18,7 @@ from pynwb import NWBHDF5IO
 np.set_printoptions(suppress=True, precision=2)
 
 sys.path.append(os.path.abspath(os.path.join(os.getcwd(), '..')))
-import parse_nwb_functions as parse_nwb_functions
+import preprocessing.parse_nwb_functions as parse_nwb_functions
 importlib.reload(parse_nwb_functions)
 
 '''This is a copy of parse_bonsai_functions with new functions added.'''
