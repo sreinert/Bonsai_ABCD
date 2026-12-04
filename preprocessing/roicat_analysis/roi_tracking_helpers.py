@@ -18,14 +18,18 @@ import hashlib
 
 def short_session_name(session):
     match = re.fullmatch(
-        r"ses-([^-]+)-random-(\d+)_date-\d{8}T\d{6}",
+        r"ses-(?:(full\d+)|([^-]+)-random-(\d+))_date-\d{8}T\d{6}",
         session,
     )
     if not match:
         raise ValueError(f"Unexpected session name: {session}")
 
-    condition, number = match.groups()
-    return f"{condition}_{number}"
+    full_session, condition, number = match.groups()
+
+    if full_session:
+        return full_session
+    
+    return f"{condition}_{number}" 
 
 
 def get_session_key(session, cohort):
@@ -42,11 +46,11 @@ def get_session_key(session, cohort):
             return match.group(1)
     elif cohort == '2b':
         match = re.search(
-            r'(ses-[^-]+-random-\d+_date-\d{8}T\d{6})',
+            r"ses-(?:full\d+|[^-/\\]+-random-\d+)_date-\d{8}T\d{6}",
             session,
         )
         if match:
-            return short_session_name(match.group(1))
+            return short_session_name(match.group(0))
     else:
         raise ValueError(f'Unsupported cohort: {cohort!r}')
 
