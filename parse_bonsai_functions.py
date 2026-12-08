@@ -161,6 +161,29 @@ class FrozenClockError(RuntimeError):
 
 QC_STREAMS = ["experiment-events", "licks", "treadmill-speed", "current-position", "reward", "current-landmark"]
 
+# current-landmark CSV layouts. Bonsai only ever appended columns, so every version is a prefix of LM_COLUMNS:
+#   8 cols  ... Visited                         (cohort3, ~Jan 2026, e.g. sub-001 6LM053-6LM070)
+#   9 cols  ... Visited, RewardDelivered        (cohort3, Feb-Apr 2026, incl. the probe sessions 6LM085-6LM116)
+#   11 cols ... RewardDelivered, IsGap, IgnoreInBoundaryCalculations (GoalProgress and later)
+# A still older layout put Count last (LM_COLUMNS_COUNT_LAST); it is detected by 'Odour' not being a string.
+LM_COLUMNS = ["Seconds", "Count", "Size", "Texture", "Odour", "SequencePosition", "Position",
+              "Visited", "RewDel", "IsGap", "Boundary"]
+LM_COLUMNS_COUNT_LAST = ["Seconds", "Size", "Texture", "Odour", "SequencePosition", "Position", "Visited", "Count"]
+
+
+def landmark_columns(base_path):
+    """Column names for the current-landmark CSV of a session, chosen from the number of columns in its header.
+
+    The header itself is not usable as names (texture and odour are both called 'Value.Value.Landmark')."""
+    f = sorted((Path(base_path) / "behav/current-landmark").glob("*.csv"))
+    if not f:
+        return LM_COLUMNS
+    n_cols = len(pd.read_csv(f[0], nrows=0).columns)
+    if n_cols > len(LM_COLUMNS):
+        raise ValueError(f"{f[0]}: {n_cols} landmark columns, but only {len(LM_COLUMNS)} are known ({LM_COLUMNS}). "
+                         "Bonsai probably logs a new field: add its name to LM_COLUMNS.")
+    return LM_COLUMNS[:n_cols]
+
 
 def check_stream_integrity(base_path, min_unique_frac=0.05, max_analog_gap_s=5.0, min_analog_s=60.0):
     """Read-only check of the Bonsai CSV streams of one session, run by load_data before it builds the dataframe.
@@ -265,14 +288,12 @@ def load_data(base_path, strict=True):
         buffer_data = pd.DataFrame({'Value': pd.Series(dtype=float)}, index=events_data.index[:0])
 
     if os.path.exists(Path(base_path) / "behav/current-landmark/"):
-        
-        lm_reader = Csv("behav/current-landmark/*", ["Seconds","Count","Size","Texture","Odour","SequencePosition","Position","Visited","RewDel","IsGap","Boundary"])
-        # lm_reader = Csv("behav/current-landmark/*", ["Seconds","Count","Size","Texture","Odour","SequencePosition","Position","Visited"])
-        # lm_reader = Csv("behav/current-landmark/*", ["Seconds","Size","Texture","Odour","SequencePosition","Position","Visited","Unknown"])
+        # the number of columns depends on the Bonsai version (see LM_COLUMNS)
+        lm_reader = Csv("behav/current-landmark/*", landmark_columns(base_path))
         lm_data = aeon.load(Path(base_path), lm_reader)
         #if datatype of 'Odour' is not string, reload the file
         if lm_data['Odour'].dtype != object:
-            lm_reader = Csv("behav/current-landmark/*", ["Seconds","Size","Texture","Odour","SequencePosition","Position","Visited","Count"])
+            lm_reader = Csv("behav/current-landmark/*", LM_COLUMNS_COUNT_LAST)
             lm_data = aeon.load(Path(base_path), lm_reader)
         lm_data = lm_data[lm_data['Visited'] == False]
         sess_lm_data = lm_data.drop_duplicates(subset=['Position'], keep='first')

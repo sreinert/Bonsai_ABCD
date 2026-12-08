@@ -63,9 +63,8 @@ LICK_ROWS_PER_S = 19.75       # licks CSV rows per second
 POSITION_ROWS_PER_S = 63.71   # current-position CSV rows per second
 SPEED_WINDOW_ROWS = 5         # treadmill rows averaged for the reward speed criterion (rig speedBufferWindowSize = 5)
 
-LM_COLUMNS = ["Seconds", "Count", "Size", "Texture", "Odour", "SequencePosition", "Position",
-              "Visited", "RewDel", "IsGap", "Boundary"]
-LM_COLUMNS_OLD = ["Seconds", "Size", "Texture", "Odour", "SequencePosition", "Position", "Visited", "Count"]
+LM_COLUMNS = pbf.LM_COLUMNS
+LM_COLUMNS_OLD = pbf.LM_COLUMNS_COUNT_LAST
 
 
 def _read(behav, stream, names=None):
@@ -224,7 +223,7 @@ def load_data_frozen_clock(base_path, ses_settings, duration_s=None):
     # landmarks: same column handling and filtering as load_data
     has_lm = (behav / "current-landmark").exists()
     if has_lm:
-        lm = _read(behav, "current-landmark", LM_COLUMNS)
+        lm = _read(behav, "current-landmark", pbf.landmark_columns(behav.parent))
         if lm['Odour'].dtype != object:
             lm = _read(behav, "current-landmark", LM_COLUMNS_OLD)
         lm = lm[lm['Visited'] == False].drop_duplicates(subset=['Position'], keep='first').reset_index(drop=True)
